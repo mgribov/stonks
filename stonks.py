@@ -7,6 +7,8 @@ portfolio   Show positions, cost basis and unrealized P&L
 simulate    Monte Carlo price projections (6m / 1y / 2y / 5y)
 strategy    Technical-analysis strategy recommendations
 analyze     simulate + strategy combined
+overview    Portfolio historical performance + risk metrics + benchmark comparison
+autotrade   Automated trade proposals + before/after portfolio simulation
 """
 
 import click
@@ -17,6 +19,9 @@ from stonks import portfolio as port_module
 from stonks import analysis as analysis_module
 from stonks import simulation as sim_module
 from stonks import strategy as strat_module
+from stonks import metrics as metrics_module
+from stonks import benchmark as bench_module
+from stonks import autotrade as autotrade_module
 from stonks.exceptions import (
     CSVParseError,
     InsufficientDataError,
@@ -204,6 +209,168 @@ def cmd_analyze(csv, ticker):
 
         report = strat_module.generate_strategy(t, indicators, sim_result, positions[t])
         display.print_strategy(report)
+
+
+# ---------------------------------------------------------------------------
+# _prepare_overview  (loads everything needed for overview + autotrade)
+# ---------------------------------------------------------------------------
+
+def _prepare_overview(csv_path: str) -> tuple:
+    """Load all trades, fetch all price histories (including closed positions),
+    compute open positions, fetch benchmarks, reconstruct portfolio value
+    history, and compute risk metrics.
+
+    Returns
+    -------
+    (trades_df, histories, positions, positions_map,
+     value_series, risk_metrics, comparisons)
+    """
+    try:
+        trades_df = port_module.load_trades(csv_path)
+    except CSVParseError as exc:
+        display.print_error(str(exc))
+
+    all_tickers = port_module.get_tickers(trades_df)
+
+    # Fetch histories for ALL tickers (including fully-closed ones), because
+    # compute_portfolio_value_history needs prices for the whole holding period.
+    histories: dict = {}
+    for t in all_tickers:
+        with display.spinner_context(f"Fetching {t}…"):
+            try:
+                histories[t] = data_module.fetch_history(t)
+            except TickerNotFoundError as exc:
+                display.print_warning(str(exc))
+
+    if not histories:
+        display.print_error("Could not fetch market data for any ticker.")
+
+    # Compute open positions (closed ones are excluded by compute_positions)
+    valid_df = trades_df[trades_df["ticker"].isin(histories)]
+    positions = port_module.compute_positions(valid_df)
+    positions_map = {p["ticker"]: p for p in positions}
+
+    # Fetch benchmark index histories
+    benchmarks: dict = {}
+    for label, symbol in bench_module.BENCHMARKS.items():
+        with display.spinner_context(f"Fetching benchmark {label}…"):
+            try:
+                benchmarks[label] = bench_module.fetch_benchmark(symbol)
+            except TickerNotFoundError:
+                display.print_warning(f"Could not fetch benchmark {label} ({symbol})")
+
+    # Reconstruct portfolio daily value
+    with display.spinner_context("Computing portfolio value history…"):
+        value_series = metrics_module.compute_portfolio_value_history(
+            trades_df, histories
+        )
+
+    # Risk metrics (use S&P 500 daily returns for Beta/Alpha)
+    sp500_returns = None
+    if "S&P 500" in benchmarks:
+        sp500_returns = benchmarks["S&P 500"].pct_change().dropna()
+    risk_metrics = metrics_module.compute_risk_metrics(value_series, sp500_returns)
+
+    # Benchmark return comparisons
+    comparisons: dict = {}
+    for label, bench_close in benchmarks.items():
+        comp = bench_module.compute_benchmark_comparison(value_series, bench_close, label)
+        if comp:
+            comparisons[label] = comp
+
+    return (
+        trades_df, histories, positions, positions_map,
+        value_series, risk_metrics, comparisons,
+    )
+
+
+# ---------------------------------------------------------------------------
+# overview
+# ---------------------------------------------------------------------------
+
+@cli.command("overview")
+@click.option(
+    "--csv",
+    required=True,
+    type=click.Path(exists=True),
+    help="Path to trades CSV file.",
+)
+def cmd_overview(csv):
+    """Portfolio historical performance: value history, risk metrics, and benchmark comparison."""
+    _, _, _, _, value_series, risk_metrics, comparisons = _prepare_overview(csv)
+
+    if value_series.empty:
+        display.print_error(
+            "Could not reconstruct portfolio value history. "
+            "Check that market data is available for your tickers."
+        )
+
+    display.print_overview(value_series, risk_metrics, comparisons)
+
+
+# ---------------------------------------------------------------------------
+# autotrade
+# ---------------------------------------------------------------------------
+
+@cli.command("autotrade")
+@click.option(
+    "--csv",
+    required=True,
+    type=click.Path(exists=True),
+    help="Path to trades CSV file.",
+)
+@click.option(
+    "--horizon",
+    default="6m",
+    type=click.Choice(["6m", "1y", "2y", "5y"]),
+    show_default=True,
+    help="Strategy horizon used to score trade proposals.",
+)
+def cmd_autotrade(csv, horizon):
+    """Propose trades based on current portfolio and market state, then simulate outcomes."""
+    (
+        trades_df, histories, positions, positions_map,
+        value_series, _risk_metrics, _comparisons,
+    ) = _prepare_overview(csv)
+
+    if not positions:
+        display.print_error("No open positions found.")
+
+    # Build strategy reports for every open position with valid data
+    strategy_reports: dict = {}
+    for t, pos in positions_map.items():
+        if t not in histories:
+            continue
+        try:
+            indicators = analysis_module.compute_all_indicators(histories[t])
+        except InsufficientDataError as exc:
+            display.print_warning(f"{t}: {exc} — skipping strategy scoring")
+            continue
+        sim_result = sim_module.simulate_ticker(t, pos, histories[t])
+        strategy_reports[t] = strat_module.generate_strategy(t, indicators, sim_result, pos)
+
+    if not strategy_reports:
+        display.print_error("Insufficient market data to score any positions.")
+
+    total_portfolio_value = sum(p["current_value"] for p in positions)
+
+    proposals = autotrade_module.propose_trades(
+        positions,
+        strategy_reports,
+        total_portfolio_value,
+        horizon=horizon,
+    )
+
+    # Portfolio simulation BEFORE proposals
+    sim_before = sim_module.simulate_portfolio(positions_map, histories)
+
+    # Apply proposals and simulate AFTER
+    proposed_map = autotrade_module.apply_proposals(positions, proposals)
+    # Restrict histories to tickers still in proposed portfolio
+    histories_proposed = {t: histories[t] for t in proposed_map if t in histories}
+    sim_after = sim_module.simulate_portfolio(proposed_map, histories_proposed)
+
+    display.print_autotrade(proposals, sim_before, sim_after, horizon)
 
 
 # ---------------------------------------------------------------------------

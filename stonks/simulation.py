@@ -1,8 +1,8 @@
 """Geometric Brownian Motion Monte Carlo simulation.
 
-``simulate_ticker`` is the main entry point.  It runs 1,000 vectorised GBM
-paths for each of the four standard time horizons and returns a
-``SimulationResult`` dict containing per-horizon statistics.
+``simulate_ticker`` runs 1,000 vectorised GBM paths for a single position.
+``simulate_portfolio`` runs a correlated multi-asset simulation using
+Cholesky decomposition to preserve cross-asset return correlations.
 """
 
 import numpy as np
@@ -114,4 +114,125 @@ def simulate_ticker(ticker: str, position: dict, price_df: pd.DataFrame) -> dict
         "mu": mu,
         "sigma": sigma,
         "horizons": horizons,
+    }
+
+
+def simulate_portfolio(
+    positions_map: dict,        # {ticker: position_dict}
+    histories_map: dict,        # {ticker: price_df}
+    n_simulations: int = N_SIMULATIONS,
+    seed: int = 42,
+) -> dict:
+    """Run a correlated multi-asset GBM simulation for the whole portfolio.
+
+    Asset returns are correlated via Cholesky decomposition of the historical
+    daily covariance matrix, so diversification effects are correctly captured.
+
+    Parameters
+    ----------
+    positions_map:
+        ``{ticker: position_dict}`` for open positions.
+    histories_map:
+        ``{ticker: price_df}`` for the same tickers.
+
+    Returns
+    -------
+    dict with keys:
+        tickers, current_value, total_cost,
+        horizons: list of HorizonStats dicts (one per standard horizon)
+    """
+    tickers = [t for t in positions_map if t in histories_map]
+    if not tickers:
+        return {}
+
+    k = len(tickers)
+    mus, sigmas, current_prices_arr, shares_arr = [], [], [], []
+    total_cost_total = 0.0
+    returns_list = []
+
+    for t in tickers:
+        mu, sigma = compute_gbm_params(histories_map[t])
+        close = histories_map[t]["Close"]
+        log_r = np.log(close / close.shift(1)).dropna().rename(t)
+        returns_list.append(log_r)
+
+        pos = positions_map[t]
+        mus.append(mu)
+        sigmas.append(sigma)
+        current_prices_arr.append(pos["current_price"])
+        shares_arr.append(pos["shares"])
+        total_cost_total += pos["total_cost"]
+
+    total_current_value = sum(
+        positions_map[t]["current_price"] * positions_map[t]["shares"]
+        for t in tickers
+    )
+
+    # Build correlation matrix from shared return history
+    returns_df = pd.concat(returns_list, axis=1).dropna()
+    if len(returns_df) > 10 and k > 1:
+        corr = returns_df.corr().values
+    else:
+        corr = np.eye(k)
+
+    sigmas_arr = np.array(sigmas)
+    mus_arr = np.array(mus)
+    dt = 1.0 / TRADING_DAYS_PER_YEAR
+
+    # Daily covariance matrix with a tiny jitter for numerical stability
+    cov_daily = np.outer(sigmas_arr, sigmas_arr) * corr * dt
+    cov_daily += np.eye(k) * 1e-10
+    L = np.linalg.cholesky(cov_daily)           # lower triangular
+
+    # GBM drift per day per asset (Itô-corrected)
+    mu_gbm = mus_arr * dt - 0.5 * sigmas_arr ** 2 * dt
+
+    cp_arr = np.array(current_prices_arr)
+    sh_arr = np.array(shares_arr)
+
+    rng = np.random.default_rng(seed)
+    horizon_results = []
+
+    for label, days in HORIZONS.items():
+        # Z shape: (n_simulations, days, k) — independent standard normals
+        Z_raw = rng.standard_normal((n_simulations, days, k))
+        # Correlate via Cholesky: each (n, days) slice @ L.T → correlated noise
+        Z_corr = Z_raw @ L.T                    # (n, days, k)
+
+        # Cumulative log-returns for each asset
+        log_rets = mu_gbm + Z_corr              # drift broadcast over (n, days, k)
+        final_prices = cp_arr * np.exp(log_rets.sum(axis=1))  # (n, k)
+
+        # Aggregate to portfolio value
+        final_values = (final_prices * sh_arr).sum(axis=1)    # (n,)
+
+        p10 = float(np.percentile(final_values, 10))
+        p50 = float(np.percentile(final_values, 50))
+        p90 = float(np.percentile(final_values, 90))
+        prob_profit = float(np.mean(final_values > total_cost_total))
+
+        def _pct(v: float) -> float:
+            return (v - total_cost_total) / total_cost_total * 100.0 \
+                if total_cost_total > 0 else 0.0
+
+        horizon_results.append({
+            "horizon_label": label,
+            "horizon_days": days,
+            "value_p10": p10,
+            "value_p50": p50,
+            "value_p90": p90,
+            "pnl_p10": p10 - total_cost_total,
+            "pnl_p50": p50 - total_cost_total,
+            "pnl_p90": p90 - total_cost_total,
+            "pnl_pct_p10": _pct(p10),
+            "pnl_pct_p50": _pct(p50),
+            "pnl_pct_p90": _pct(p90),
+            "prob_profit": prob_profit,
+        })
+
+    return {
+        "tickers": tickers,
+        "current_value": total_current_value,
+        "total_cost": total_cost_total,
+        "horizons": horizon_results,
     }
