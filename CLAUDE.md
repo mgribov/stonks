@@ -22,10 +22,16 @@ python stonks.py analyze   --csv sample_trades.csv [TICKER] # simulate + strateg
 ## CSV Format (no header row)
 
 ```
-IBM,5,2026-01-01 12:00:00,151.03
+IBM,5,2026-01-01 12:00:00,151.03,Buy
+AAPL,3,02/12/26,265.00,Sell
 ```
 
-Columns: `ticker, shares, date, price`. Dollar signs are stripped automatically. Multiple rows for the same ticker represent separate lots (weighted average cost basis is computed).
+Columns: `ticker, shares, date, price, trade_type`
+
+- `trade_type`: `Buy` or `Sell` (case-insensitive). 4-column CSVs without this field are treated as all-Buy for backward compatibility.
+- `date`: accepts `MM/DD/YY` (e.g. `02/12/26`) or ISO format (`2026-01-01 12:00:00`). Mixed formats within the same file are fine.
+- `price`: dollar signs and commas are stripped automatically.
+- Multiple rows for the same ticker are processed chronologically using the running average-cost method. Sells realise P&L at the average cost of the open position at that point in time.
 
 ---
 

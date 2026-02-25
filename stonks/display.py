@@ -63,7 +63,13 @@ def _sig_color(score: int) -> str:
 # ---------------------------------------------------------------------------
 
 def print_portfolio(positions: list) -> None:
-    """Render a full portfolio overview table with a totals footer."""
+    """Render a full portfolio overview table with a totals footer.
+
+    When any position carries a non-zero realized P&L (from Sell trades) two
+    extra columns appear: "Realized P&L" and "Total P&L".
+    """
+    show_realized = any(p.get("realized_pnl", 0.0) != 0.0 for p in positions)
+
     table = Table(
         title="[bold]Portfolio Overview[/bold]",
         box=box.ROUNDED,
@@ -77,29 +83,47 @@ def print_portfolio(positions: list) -> None:
     table.add_column("Cost Basis", justify="right")
     table.add_column("Market Value", justify="right")
     table.add_column("Unrealized P&L", justify="right")
+    if show_realized:
+        table.add_column("Realized P&L", justify="right")
+        table.add_column("Total P&L", justify="right")
     table.add_column("P&L %", justify="right")
 
     total_cost = sum(p["total_cost"] for p in positions)
     total_value = sum(p["current_value"] for p in positions)
-    total_pnl = total_value - total_cost
+    total_unrealized = total_value - total_cost
+    total_realized = sum(p.get("realized_pnl", 0.0) for p in positions)
+    total_pnl = total_unrealized + total_realized
+    # Total P&L % relative to cost basis of open positions
     total_pnl_pct = (total_pnl / total_cost * 100) if total_cost else 0.0
 
-    table.columns[4].footer = _money(total_cost)
-    table.columns[5].footer = _money(total_value)
-    table.columns[6].footer = _pnl_money(total_pnl)
-    table.columns[7].footer = _pct(total_pnl_pct)
+    col = 4  # track footer column index
+    table.columns[col].footer = _money(total_cost); col += 1
+    table.columns[col].footer = _money(total_value); col += 1
+    table.columns[col].footer = _pnl_money(total_unrealized); col += 1
+    if show_realized:
+        table.columns[col].footer = _pnl_money(total_realized); col += 1
+        table.columns[col].footer = _pnl_money(total_pnl); col += 1
+    table.columns[col].footer = _pct(total_pnl_pct)
 
     for p in positions:
-        table.add_row(
+        unrealized = p["unrealized_pnl"]
+        realized = p.get("realized_pnl", 0.0)
+        total = unrealized + realized
+
+        row = [
             p["ticker"],
-            f"{p['shares']:.0f}",
+            f"{p['shares']:.4g}",
             _money(p["avg_cost"]),
             _money(p["current_price"]),
             _money(p["total_cost"]),
             _money(p["current_value"]),
-            _pnl_money(p["unrealized_pnl"]),
-            _pct(p["pnl_pct"]),
-        )
+            _pnl_money(unrealized),
+        ]
+        if show_realized:
+            row.append(_pnl_money(realized) if realized != 0.0 else "[dim]—[/dim]")
+            row.append(_pnl_money(total))
+        row.append(_pct(p["pnl_pct"]))
+        table.add_row(*row)
 
     console.print()
     console.print(table)
