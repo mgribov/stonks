@@ -1,4 +1,97 @@
-## 1. Introduction  
+# Stonks
+
+A Python CLI for paper trading, portfolio analysis, and stock strategy research.
+
+---
+
+## Tools
+
+### `stonks.py` — Portfolio analysis CLI
+
+```bash
+pip install -r requirements.txt
+
+python3 stonks.py portfolio --csv trades.csv          # P&L overview for all positions
+python3 stonks.py simulate  --csv trades.csv [TICKER] # Monte Carlo price projections (6m/1y/2y/5y)
+python3 stonks.py strategy  --csv trades.csv [TICKER] # Technical-analysis strategy recommendations
+python3 stonks.py analyze   --csv trades.csv [TICKER] # simulate + strategy combined
+```
+
+`TICKER` is optional; omit to process every ticker in the CSV.
+
+**Trades CSV format** (no header row):
+
+```
+AAPL,10,2025-11-15 09:30:00,228.52,Buy
+AAPL,3,02/12/26,265.00,Sell
+```
+
+Columns: `ticker, shares, date, price, trade_type`
+
+| Column | Notes |
+|---|---|
+| `ticker` | Stock symbol, case-insensitive |
+| `shares` | Quantity; fractional shares accepted (e.g. `0.017`) |
+| `date` | `MM/DD/YY` (e.g. `02/12/26`) **or** ISO datetime (e.g. `2026-01-01 12:00:00`). Mixed formats in the same file are fine. |
+| `price` | Execution price. `$` signs and commas are stripped automatically. |
+| `trade_type` | `Buy` or `Sell` (case-insensitive). Omitting this column (4-column CSV) treats all rows as Buy. |
+
+Multiple rows for the same ticker are processed chronologically with the **running average-cost method**: each Sell realises P&L at the average cost of the open position at that moment.
+
+---
+
+### `extract_trades.py` — Brokerage screenshot → CSV
+
+Extracts trade data from a brokerage trade-history **screenshot** (PNG, JPG, WEBP, or GIF) using Claude's vision API and writes a stonks-compatible CSV.
+
+**Requirements**
+
+- `anthropic` Python package (`pip install anthropic` or `pip install -r requirements.txt`)
+- An Anthropic API key — set the `ANTHROPIC_API_KEY` environment variable, or pass `--api-key`
+
+**Usage**
+
+```bash
+# Writes ira.csv next to ira.png (default output name = image name + .csv)
+python3 extract_trades.py ira.png
+
+# Specify output path
+python3 extract_trades.py ira.png -o my_trades.csv
+
+# Print extracted CSV to stdout without writing a file
+python3 extract_trades.py ira.png --show
+
+# Pass API key inline
+python3 extract_trades.py ira.png --api-key sk-ant-...
+```
+
+**What it extracts**
+
+The script instructs Claude to identify these columns from the screenshot:
+
+| Source column | CSV column | Notes |
+|---|---|---|
+| Symbol | `ticker` | Uppercased automatically |
+| Quantity | `shares` | Preserves fractional values |
+| Date | `date` | Kept in MM/DD/YY as shown; stonks parses it directly |
+| Price executed | `price` | **Actual fill price** — for stop/limit orders this is the execution price, not the stop/limit price |
+| Order type | `trade_type` | `Buy` or `Sell` |
+
+Only rows with `Status = Executed` are included. Footnote symbols (`†`, `*`, `#`) are stripped from numeric values automatically.
+
+**Model used:** `claude-haiku-4-5-20251001` (fast, low-cost vision model).
+
+**Example**
+
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...
+python3 extract_trades.py ira.png
+python3 stonks.py portfolio --csv ira.csv
+```
+
+---
+
+## 1. Introduction
 
 | **Audience** | **Goal** | **Assumptions** |
 |--------------|----------|-----------------|

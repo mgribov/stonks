@@ -19,6 +19,34 @@ python stonks.py analyze   --csv sample_trades.csv [TICKER] # simulate + strateg
 
 `TICKER` is optional; omit to process all tickers in the CSV.
 
+## extract_trades.py — Brokerage screenshot extractor
+
+Converts a brokerage trade-history screenshot into a stonks-compatible CSV using the Claude vision API.
+
+```bash
+python3 extract_trades.py ira.png                   # writes ira.csv
+python3 extract_trades.py ira.png -o my_trades.csv  # custom output
+python3 extract_trades.py ira.png --show            # stdout only
+python3 extract_trades.py ira.png --api-key sk-ant-...
+```
+
+**Requirements:** `anthropic>=0.40.0` (already in `requirements.txt`) + `ANTHROPIC_API_KEY` env var.
+
+**Model:** `claude-haiku-4-5-20251001`
+
+**Supported image formats:** PNG, JPG, JPEG, WEBP, GIF
+
+**Column mapping from screenshot → CSV:**
+- Symbol → `ticker`
+- Quantity → `shares` (fractional values preserved)
+- Date → `date` (kept as MM/DD/YY; stonks parses this natively)
+- Price executed → `price` (actual fill price, not the stop/limit price for stop orders)
+- Order type → `trade_type` (`Buy` / `Sell`)
+
+Only `Status = Executed` rows are included. Footnote characters (`†`, `*`, `#`) are stripped from prices. The output CSV has no header row and is directly loadable by all `stonks.py` commands.
+
+---
+
 ## CSV Format (no header row)
 
 ```
