@@ -11,7 +11,10 @@ overview    Portfolio historical performance + risk metrics + benchmark comparis
 autotrade   Automated trade proposals + before/after portfolio simulation
 """
 
+import re
+
 import click
+import pandas as pd
 
 from stonks import display
 from stonks import data as data_module
@@ -28,6 +31,96 @@ from stonks.exceptions import (
     StonksError,
     TickerNotFoundError,
 )
+
+
+# ---------------------------------------------------------------------------
+# CLI trade parsing
+# ---------------------------------------------------------------------------
+
+_DATE_RE = re.compile(r"(\d{4}[-/]\d{2}[-/]\d{2}|\d{1,2}/\d{1,2}/\d{2})")
+
+
+def _parse_cli_trades(trade_strings: tuple) -> pd.DataFrame:
+    """Parse one or more ``--trade`` strings into a trades DataFrame.
+
+    Accepted formats
+    ----------------
+    ``TICKER,SHARES,PRICE``                  date = today, type = Buy
+    ``TICKER,SHARES,PRICE,TYPE``             date = today
+    ``TICKER,SHARES,DATE,PRICE,TYPE``        full CSV-equivalent format
+
+    DATE accepts the same formats as the trades CSV (ISO or MM/DD/YY).
+    PRICE may include a leading ``$``.
+    TYPE is case-insensitive (``buy`` / ``sell``).
+    """
+    today = pd.Timestamp.today().normalize()
+    rows = []
+
+    for raw in trade_strings:
+        parts = [p.strip() for p in raw.split(",")]
+        n = len(parts)
+
+        if n == 3:
+            ticker_s, shares_s, price_s = parts
+            date, trade_type = today, "Buy"
+        elif n == 4:
+            ticker_s, shares_s, price_s, trade_type = parts
+            date = today
+        elif n == 5:
+            ticker_s, shares_s, date_s, price_s, trade_type = parts
+            # Re-use the same date logic as portfolio.py
+            date_s = date_s.strip()
+            if re.match(r"^\d{1,2}/\d{1,2}/\d{2}$", date_s):
+                date = pd.to_datetime(date_s, format="%m/%d/%y")
+            else:
+                date = pd.to_datetime(date_s)
+        else:
+            display.print_error(
+                f"Invalid --trade value: '{raw}'\n"
+                "  Expected formats:\n"
+                "    TICKER,SHARES,PRICE\n"
+                "    TICKER,SHARES,PRICE,TYPE\n"
+                "    TICKER,SHARES,DATE,PRICE,TYPE"
+            )
+
+        try:
+            shares = float(shares_s)
+            price = float(re.sub(r"[$,]", "", price_s))
+        except ValueError as exc:
+            display.print_error(f"Invalid --trade value in '{raw}': {exc}")
+
+        trade_type = trade_type.strip().title()
+        if trade_type not in ("Buy", "Sell"):
+            display.print_error(
+                f"Invalid trade type '{trade_type}' in '--trade {raw}'. Use Buy or Sell."
+            )
+
+        rows.append({
+            "ticker":     ticker_s.strip().upper(),
+            "shares":     shares,
+            "date":       date,
+            "price":      price,
+            "trade_type": trade_type,
+        })
+
+    return pd.DataFrame(rows)
+
+
+def _print_extra_trades_note(extra_df: pd.DataFrame) -> None:
+    """Print a labelled summary of the extra trades that were injected."""
+    display.console.print()
+    display.console.print("  [bold yellow]Including extra trade(s) from --trade:[/bold yellow]")
+    for _, row in extra_df.iterrows():
+        action_color = "green" if row["trade_type"] == "Buy" else "red"
+        arrow = "▲" if row["trade_type"] == "Buy" else "▼"
+        date_str = row["date"].strftime("%Y-%m-%d")
+        display.console.print(
+            f"    [{action_color}]{arrow}[/]  [bold cyan]{row['ticker']}[/bold cyan]"
+            f"  {row['trade_type']}  {row['shares']:.4g} shs"
+            f"  @ [bold]${row['price']:,.4g}[/bold]"
+            f"  ([dim]{date_str}[/dim])"
+        )
+    display.console.print()
 
 
 # ---------------------------------------------------------------------------
@@ -215,10 +308,21 @@ def cmd_analyze(csv, ticker):
 # _prepare_overview  (loads everything needed for overview + autotrade)
 # ---------------------------------------------------------------------------
 
-def _prepare_overview(csv_path: str) -> tuple:
+def _prepare_overview(
+    csv_path: str,
+    extra_trades_df: "pd.DataFrame | None" = None,
+) -> tuple:
     """Load all trades, fetch all price histories (including closed positions),
     compute open positions, fetch benchmarks, reconstruct portfolio value
     history, and compute risk metrics.
+
+    Parameters
+    ----------
+    csv_path:
+        Path to the trades CSV file.
+    extra_trades_df:
+        Optional DataFrame of additional trades (from ``--trade`` flags) to
+        merge into the trade history before any computation.
 
     Returns
     -------
@@ -229,6 +333,10 @@ def _prepare_overview(csv_path: str) -> tuple:
         trades_df = port_module.load_trades(csv_path)
     except CSVParseError as exc:
         display.print_error(str(exc))
+
+    # Merge extra trades supplied via --trade flags
+    if extra_trades_df is not None and not extra_trades_df.empty:
+        trades_df = pd.concat([trades_df, extra_trades_df], ignore_index=True)
 
     all_tickers = port_module.get_tickers(trades_df)
 
@@ -295,9 +403,26 @@ def _prepare_overview(csv_path: str) -> tuple:
     type=click.Path(exists=True),
     help="Path to trades CSV file.",
 )
-def cmd_overview(csv):
+@click.option(
+    "--trade",
+    "extra_trades",
+    multiple=True,
+    metavar="TRADE",
+    help=(
+        "Inject an additional trade before computing the overview. "
+        "Formats: TICKER,SHARES,PRICE  or  TICKER,SHARES,PRICE,TYPE  "
+        "or  TICKER,SHARES,DATE,PRICE,TYPE. "
+        "Repeatable for multiple trades."
+    ),
+)
+def cmd_overview(csv, extra_trades):
     """Portfolio historical performance: value history, risk metrics, and benchmark comparison."""
-    _, _, _, _, value_series, risk_metrics, comparisons = _prepare_overview(csv)
+    extra_df = _parse_cli_trades(extra_trades) if extra_trades else None
+
+    if extra_df is not None:
+        _print_extra_trades_note(extra_df)
+
+    _, _, _, _, value_series, risk_metrics, comparisons = _prepare_overview(csv, extra_df)
 
     if value_series.empty:
         display.print_error(
@@ -326,12 +451,29 @@ def cmd_overview(csv):
     show_default=True,
     help="Strategy horizon used to score trade proposals.",
 )
-def cmd_autotrade(csv, horizon):
+@click.option(
+    "--trade",
+    "extra_trades",
+    multiple=True,
+    metavar="TRADE",
+    help=(
+        "Inject an additional trade before generating proposals. "
+        "Formats: TICKER,SHARES,PRICE  or  TICKER,SHARES,PRICE,TYPE  "
+        "or  TICKER,SHARES,DATE,PRICE,TYPE. "
+        "Repeatable for multiple trades."
+    ),
+)
+def cmd_autotrade(csv, horizon, extra_trades):
     """Propose trades based on current portfolio and market state, then simulate outcomes."""
+    extra_df = _parse_cli_trades(extra_trades) if extra_trades else None
+
+    if extra_df is not None:
+        _print_extra_trades_note(extra_df)
+
     (
         trades_df, histories, positions, positions_map,
         value_series, _risk_metrics, _comparisons,
-    ) = _prepare_overview(csv)
+    ) = _prepare_overview(csv, extra_df)
 
     if not positions:
         display.print_error("No open positions found.")
