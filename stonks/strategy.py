@@ -174,6 +174,15 @@ def _build_reasons(indicators: dict, sim_horizon: dict, horizon_label: str) -> l
 # Public API
 # ---------------------------------------------------------------------------
 
+def compute_composite_score(indicators: dict, horizon_label: str) -> tuple:
+    """Public wrapper — return ``(total_score, breakdown)`` for *horizon_label*.
+
+    Delegates to ``_compute_composite_score`` using the horizon-specific
+    indicator weights.  Score is clamped to [-8, +8].
+    """
+    return _compute_composite_score(indicators, horizon_label)
+
+
 def score_horizon(indicators: dict, sim_horizon: dict, horizon_label: str) -> dict:
     """Score a single time horizon and return a ``HorizonRecommendation`` dict."""
     composite_score, breakdown = _compute_composite_score(indicators, horizon_label)

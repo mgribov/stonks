@@ -25,6 +25,7 @@ from stonks import strategy as strat_module
 from stonks import metrics as metrics_module
 from stonks import benchmark as bench_module
 from stonks import autotrade as autotrade_module
+from stonks.strategy import compute_composite_score
 from stonks.exceptions import (
     CSVParseError,
     InsufficientDataError,
@@ -513,6 +514,179 @@ def cmd_autotrade(csv, horizon, extra_trades):
     sim_after = sim_module.simulate_portfolio(proposed_map, histories_proposed)
 
     display.print_autotrade(proposals, sim_before, sim_after, horizon)
+
+
+# ---------------------------------------------------------------------------
+# scout
+# ---------------------------------------------------------------------------
+
+_MAX_SCOUT_TICKERS = 5
+
+
+@cli.command("scout")
+@click.argument("tickers", nargs=-1, required=True)
+@click.option(
+    "--shares",
+    default=10,
+    show_default=True,
+    type=click.FloatRange(min=0.001),
+    help="Number of shares to add per ticker (fractional shares allowed).",
+)
+@click.option(
+    "--csv",
+    "csv_path",
+    type=click.Path(exists=True),
+    default=None,
+    help="Existing portfolio CSV to add picks to. Omit to analyse picks in isolation.",
+)
+def cmd_scout(tickers, shares, csv_path):
+    """Scout up to 5 tickers and simulate their impact on the portfolio.
+
+    For each TICKER, a Buy of SHARES shares at today's current market price is
+    created and added to the portfolio (either standalone or merged with an
+    existing --csv portfolio).  The command then shows:
+
+    \b
+      • A scouted-positions table with live prices and indicator scores
+      • A correlated portfolio simulation across all four horizons
+      • If --csv is given: a full historical overview of the combined portfolio
+
+    \b
+    Examples:
+      stonks.py scout AAPL NVDA MSFT
+      stonks.py scout AAPL NVDA --shares 5
+      stonks.py scout GOOGL AMZN TSLA --csv ira.csv --shares 20
+    """
+    tickers = [t.upper() for t in tickers]
+
+    if len(tickers) > _MAX_SCOUT_TICKERS:
+        display.print_error(
+            f"Maximum {_MAX_SCOUT_TICKERS} tickers allowed. "
+            f"Got {len(tickers)}: {', '.join(tickers)}"
+        )
+
+    # ------------------------------------------------------------------ #
+    # 1. Fetch price histories and ticker metadata
+    # ------------------------------------------------------------------ #
+    histories: dict = {}
+    for t in tickers:
+        with display.spinner_context(f"Fetching {t}…"):
+            try:
+                histories[t] = data_module.fetch_history(t)
+            except TickerNotFoundError as exc:
+                display.print_warning(str(exc))
+
+    valid_tickers = [t for t in tickers if t in histories]
+    if not valid_tickers:
+        display.print_error("Could not fetch market data for any of the specified tickers.")
+
+    ticker_info: dict = {}
+    for t in valid_tickers:
+        with display.spinner_context(f"Fetching info for {t}…"):
+            ticker_info[t] = data_module.fetch_ticker_info(t)
+
+    # ------------------------------------------------------------------ #
+    # 2. Build today's Buy trades at current market price
+    # ------------------------------------------------------------------ #
+    today = pd.Timestamp.today().normalize()
+    extra_rows = []
+    for t in valid_tickers:
+        price = data_module.fetch_current_price(t)
+        extra_rows.append({
+            "ticker":     t,
+            "shares":     float(shares),
+            "date":       today,
+            "price":      price,
+            "trade_type": "Buy",
+        })
+    extra_df = pd.DataFrame(extra_rows)
+
+    # ------------------------------------------------------------------ #
+    # 3. Compute indicators and composite scores for each scouted ticker
+    # ------------------------------------------------------------------ #
+    picks: list = []
+    for row in extra_rows:
+        t = row["ticker"]
+        indicators = None
+        score_6m = None
+        try:
+            indicators = analysis_module.compute_all_indicators(histories[t])
+            score_6m, _ = compute_composite_score(indicators, "6m")
+        except InsufficientDataError:
+            pass
+
+        info = ticker_info.get(t, {})
+        picks.append({
+            "ticker":    t,
+            "name":      info.get("name", t),
+            "sector":    info.get("sector", "—"),
+            "exchange":  info.get("exchange", "—"),
+            "price":     row["price"],
+            "shares":    shares,
+            "score_6m":  score_6m,
+            "indicators": indicators,
+        })
+
+    display.print_scout_picks(picks, int(shares) if shares == int(shares) else shares)
+
+    # ------------------------------------------------------------------ #
+    # 4a. Standalone mode — no --csv: analyse only the scouted positions
+    # ------------------------------------------------------------------ #
+    if csv_path is None:
+        # Compute positions directly from extra_df (prices are already cached)
+        positions_list = port_module.compute_positions(extra_df)
+        positions_map  = {p["ticker"]: p for p in positions_list}
+
+        if not positions_map:
+            display.print_error("No valid positions could be constructed from scouted tickers.")
+
+        display.console.rule("[bold cyan] Portfolio Simulation — Scouted Positions [/bold cyan]")
+        sim = sim_module.simulate_portfolio(positions_map, histories)
+        display.print_portfolio_simulation(sim)
+
+        # Per-horizon strategy panels for each ticker
+        display.console.rule("[bold cyan] Per-Ticker Analysis [/bold cyan]")
+        for t, pos in positions_map.items():
+            if t not in histories:
+                continue
+            display.print_ticker_header(t)
+            try:
+                ind = analysis_module.compute_all_indicators(histories[t])
+            except InsufficientDataError as exc:
+                display.print_warning(f"{t}: {exc}")
+                continue
+            sim_ticker = sim_module.simulate_ticker(t, pos, histories[t])
+            report = strat_module.generate_strategy(t, ind, sim_ticker, pos)
+            display.print_strategy(report)
+
+        return
+
+    # ------------------------------------------------------------------ #
+    # 4b. Combined mode — merge picks into existing portfolio
+    # ------------------------------------------------------------------ #
+    (
+        _trades_df, combined_histories, positions_list, positions_map,
+        value_series, risk_metrics, comparisons,
+    ) = _prepare_overview(csv_path, extra_df)
+
+    # Ensure scouted tickers' histories are available for the simulation
+    for t, hist in histories.items():
+        combined_histories.setdefault(t, hist)
+
+    # Overview of the combined portfolio (historical + new picks from today)
+    if value_series.empty:
+        display.print_warning(
+            "Could not reconstruct historical value series — "
+            "overview will be partial."
+        )
+    display.print_overview(value_series, risk_metrics, comparisons)
+
+    # Correlated portfolio simulation across all 4 horizons
+    display.console.rule(
+        "[bold cyan] Portfolio Simulation — Combined Portfolio [/bold cyan]"
+    )
+    sim = sim_module.simulate_portfolio(positions_map, combined_histories)
+    display.print_portfolio_simulation(sim)
 
 
 # ---------------------------------------------------------------------------

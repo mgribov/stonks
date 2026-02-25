@@ -10,16 +10,106 @@ A Python CLI for paper trading, portfolio analysis, and stock strategy research.
 
 ```bash
 pip install -r requirements.txt
+```
 
+#### Commands
+
+```bash
+# Per-position commands
 python3 stonks.py portfolio --csv trades.csv          # P&L overview for all positions
 python3 stonks.py simulate  --csv trades.csv [TICKER] # Monte Carlo price projections (6m/1y/2y/5y)
 python3 stonks.py strategy  --csv trades.csv [TICKER] # Technical-analysis strategy recommendations
 python3 stonks.py analyze   --csv trades.csv [TICKER] # simulate + strategy combined
+
+# Portfolio-level commands
+python3 stonks.py overview  --csv trades.csv          # Historical value, risk metrics, benchmark comparison
+python3 stonks.py autotrade --csv trades.csv          # Automated trade proposals + portfolio simulation
+python3 stonks.py scout AAPL NVDA MSFT                # Scout up to 5 tickers and simulate the portfolio
 ```
 
-`TICKER` is optional; omit to process every ticker in the CSV.
+`TICKER` is optional on `simulate`, `strategy`, and `analyze`; omit to process every ticker in the CSV.
 
-**Trades CSV format** (no header row):
+---
+
+#### `overview`
+
+Reconstructs the portfolio's daily value history by replaying all trades, then displays:
+
+- Unicode sparkline of portfolio value over time with total return
+- Risk metrics: CAGR, Total Return, Annualised Volatility, Sharpe, Sortino, Max Drawdown, Calmar, VaR 95%, CVaR 95%, Beta and Alpha vs S&P 500
+- Benchmark comparison table against S&P 500, NASDAQ, and Dow Jones (total return, CAGR, excess return)
+
+---
+
+#### `autotrade`
+
+Scores every open position with a horizon-weighted composite of RSI, MACD, SMA, and Bollinger Band signals, then generates trade proposals:
+
+| Score | Action |
+|---|---|
+| ≥ +5 | BUY Strong — add 5% of portfolio value |
+| ≥ +3 | BUY Moderate — add 3% of portfolio value |
+| ≤ −3 | SELL Partial — sell 25% of position |
+| ≤ −4 | SELL Moderate — sell 50% of position |
+| ≤ −6 | SELL Full — sell 100% of position |
+
+After generating proposals, runs correlated GBM portfolio simulations for both the current and proposed portfolios across all four horizons.
+
+| Option | Default | Notes |
+|---|---|---|
+| `--horizon` | `6m` | Scoring horizon: `6m`, `1y`, `2y`, `5y` |
+
+---
+
+#### `scout`
+
+Adds up to 5 tickers as Buy trades at today's current market price, then shows:
+
+- Scouted-positions table: company name, sector, exchange, live price, shares, total cost, per-indicator scores (RSI / MACD / SMA / BB), and weighted 6m composite score
+- Correlated GBM portfolio simulation across all four horizons
+- Without `--csv`: full per-ticker strategy panels for each horizon
+
+| Option | Default | Notes |
+|---|---|---|
+| `--shares N` | `10` | Shares to add per ticker; fractional values allowed |
+| `--csv PATH` | — | Merge picks into an existing portfolio; omit to analyse picks in isolation |
+
+```bash
+python3 stonks.py scout AAPL NVDA MSFT
+python3 stonks.py scout AAPL NVDA --shares 5
+python3 stonks.py scout GOOGL AMZN TSLA --csv ira.csv --shares 20
+```
+
+---
+
+#### Injecting hypothetical trades (`--trade`)
+
+`overview` and `autotrade` accept one or more `--trade` flags to inject hypothetical trades before any computation. This enables what-if analysis without modifying the CSV file.
+
+```bash
+# What if I buy 3 NVDA at $135 today?
+python3 stonks.py overview  --csv ira.csv --trade "NVDA,3,135.00"
+
+# Sell AMZN and add GOOGL — how do proposals change?
+python3 stonks.py autotrade --csv ira.csv \
+  --trade "AMZN,1,225.00,Sell" \
+  --trade "GOOGL,2,180.00"
+
+# Backdate a trade with explicit date (5-field format)
+python3 stonks.py overview  --csv ira.csv --trade "MSFT,2,03/15/25,410.00,Buy"
+```
+
+| Fields | Format | Date | Type |
+|---|---|---|---|
+| 3 | `TICKER,SHARES,PRICE` | today | Buy |
+| 4 | `TICKER,SHARES,PRICE,TYPE` | today | explicit |
+| 5 | `TICKER,SHARES,DATE,PRICE,TYPE` | explicit | explicit |
+
+`--trade` is repeatable. The `DATE` field accepts the same formats as the trades CSV (`MM/DD/YY` or ISO).
+
+---
+
+#### Trades CSV format (no header row)
 
 ```
 AAPL,10,2025-11-15 09:30:00,228.52,Buy
@@ -36,7 +126,7 @@ Columns: `ticker, shares, date, price, trade_type`
 | `price` | Execution price. `$` signs and commas are stripped automatically. |
 | `trade_type` | `Buy` or `Sell` (case-insensitive). Omitting this column (4-column CSV) treats all rows as Buy. |
 
-Multiple rows for the same ticker are processed chronologically with the **running average-cost method**: each Sell realises P&L at the average cost of the open position at that moment.
+Multiple rows for the same ticker are processed chronologically with the **running average-cost method**: each Sell realises P&L at the average cost of the open position at that moment. Fully-closed positions (net shares = 0) are excluded from portfolio display.
 
 ---
 
@@ -67,8 +157,6 @@ python3 extract_trades.py ira.png --api-key sk-ant-...
 
 **What it extracts**
 
-The script instructs Claude to identify these columns from the screenshot:
-
 | Source column | CSV column | Notes |
 |---|---|---|
 | Symbol | `ticker` | Uppercased automatically |
@@ -80,8 +168,6 @@ The script instructs Claude to identify these columns from the screenshot:
 Only rows with `Status = Executed` are included. Footnote symbols (`†`, `*`, `#`) are stripped from numeric values automatically.
 
 **Model used:** `claude-haiku-4-5-20251001` (fast, low-cost vision model).
-
-**Example**
 
 ```bash
 export ANTHROPIC_API_KEY=sk-ant-...

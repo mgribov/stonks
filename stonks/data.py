@@ -40,6 +40,31 @@ def fetch_current_price(ticker: str) -> float:
     return float(fetch_history(ticker)["Close"].iloc[-1])
 
 
+def fetch_ticker_info(ticker: str) -> dict:
+    """Return basic company metadata for *ticker*.
+
+    Keys returned: ``name``, ``sector``, ``exchange``.
+    Falls back gracefully (returns ``"—"`` for missing fields) so callers
+    never need to guard against missing yfinance info.
+    """
+    cache_key = f"{ticker}_info"
+    if cache_key in _cache:
+        return _cache[cache_key]
+
+    try:
+        info = yf.Ticker(ticker).info
+        result = {
+            "name":     info.get("longName") or info.get("shortName") or ticker,
+            "sector":   info.get("sector")   or "—",
+            "exchange": info.get("exchange") or "—",
+        }
+    except Exception:
+        result = {"name": ticker, "sector": "—", "exchange": "—"}
+
+    _cache[cache_key] = result
+    return result
+
+
 def clear_cache() -> None:
     """Clear the in-memory cache (useful in tests)."""
     _cache.clear()

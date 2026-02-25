@@ -11,13 +11,43 @@ pip install -r requirements.txt
 ## CLI Commands
 
 ```bash
-python stonks.py portfolio --csv sample_trades.csv          # P&L overview
-python stonks.py simulate  --csv sample_trades.csv [TICKER] # Monte Carlo projections
-python stonks.py strategy  --csv sample_trades.csv [TICKER] # strategy recommendations
-python stonks.py analyze   --csv sample_trades.csv [TICKER] # simulate + strategy
+# Per-position
+python3 stonks.py portfolio --csv trades.csv          # P&L overview
+python3 stonks.py simulate  --csv trades.csv [TICKER] # Monte Carlo projections (6m/1y/2y/5y)
+python3 stonks.py strategy  --csv trades.csv [TICKER] # strategy recommendations
+python3 stonks.py analyze   --csv trades.csv [TICKER] # simulate + strategy combined
+
+# Portfolio-level
+python3 stonks.py overview  --csv trades.csv          # value history + risk metrics + benchmark comparison
+python3 stonks.py autotrade --csv trades.csv [--horizon 6m|1y|2y|5y]  # trade proposals + simulation
+python3 stonks.py scout AAPL NVDA MSFT [--shares 10] [--csv trades.csv]  # scout tickers
 ```
 
-`TICKER` is optional; omit to process all tickers in the CSV.
+`TICKER` is optional on `simulate`, `strategy`, `analyze`; omit to process all tickers in the CSV.
+
+### `overview`
+
+Reconstructs daily portfolio value by replaying all trades as a shares step-function × closing prices. Shows a Unicode sparkline, risk metrics (CAGR, Sharpe, Sortino, Beta, Alpha, Max Drawdown, VaR 95%, CVaR 95%, Calmar), and benchmark comparison vs S&P 500 (`^GSPC`), NASDAQ (`^IXIC`), Dow Jones (`^DJI`).
+
+### `autotrade`
+
+Scores each open position with horizon-weighted composite indicator scores (RSI/MACD/SMA/BB), generates BUY/HOLD/SELL proposals, then runs correlated Cholesky GBM portfolio simulations before and after applying the proposals. `--horizon` sets the scoring horizon (default `6m`).
+
+### `scout`
+
+Adds up to 5 tickers as Buy trades at today's market price (`--shares` per ticker, default 10). Shows a table of live prices, company info, and per-indicator scores. Without `--csv`: analyses picks in isolation and shows full per-ticker strategy panels. With `--csv`: merges picks into the existing portfolio, runs the portfolio overview, and simulates the combined portfolio.
+
+### `--trade` — inject hypothetical trades
+
+`overview` and `autotrade` accept `--trade` (repeatable) to inject what-if trades before any computation:
+
+```bash
+python3 stonks.py overview  --csv ira.csv --trade "NVDA,3,135.00"
+python3 stonks.py autotrade --csv ira.csv --trade "AMZN,1,225.00,Sell" --trade "GOOGL,2,180.00"
+python3 stonks.py overview  --csv ira.csv --trade "MSFT,2,03/15/25,410.00,Buy"
+```
+
+Formats: `TICKER,SHARES,PRICE` (date=today, Buy) · `TICKER,SHARES,PRICE,TYPE` · `TICKER,SHARES,DATE,PRICE,TYPE`
 
 ## extract_trades.py — Brokerage screenshot extractor
 
@@ -60,6 +90,23 @@ Columns: `ticker, shares, date, price, trade_type`
 - `date`: accepts `MM/DD/YY` (e.g. `02/12/26`) or ISO format (`2026-01-01 12:00:00`). Mixed formats within the same file are fine.
 - `price`: dollar signs and commas are stripped automatically.
 - Multiple rows for the same ticker are processed chronologically using the running average-cost method. Sells realise P&L at the average cost of the open position at that point in time.
+
+---
+
+## Portfolio-Level Module Architecture
+
+The `overview`, `autotrade`, and `scout` commands share a pipeline built from these modules:
+
+| Module | Purpose |
+|---|---|
+| `stonks/metrics.py` | `compute_portfolio_value_history(trades_df, histories)` — replays trades as a shares step-function × daily close prices → `pd.Series`. `compute_risk_metrics(value_series, benchmark_returns)` → CAGR, Sharpe, Sortino, Beta, Alpha, Max Drawdown, VaR/CVaR, Calmar. Risk-free rate constant: `RISK_FREE_RATE = 0.045`. |
+| `stonks/benchmark.py` | Fetches `^GSPC`, `^IXIC`, `^DJI` via `fetch_benchmark()` and compares returns/CAGR against the portfolio via `compute_benchmark_comparison()`. |
+| `stonks/autotrade.py` | `propose_trades(positions, strategy_reports, total_value, horizon)` — scores each position and emits BUY/HOLD/SELL proposals. `apply_proposals(positions, proposals)` — returns a new positions map with buy/sell adjustments applied (weighted avg-cost updated for buys). |
+| `stonks/simulation.py` | `simulate_portfolio(positions_map, histories_map)` — correlated multi-asset GBM using Cholesky decomposition of the historical daily covariance matrix. Returns `{tickers, current_value, total_cost, horizons[]}` matching the same `HorizonStats` shape as `simulate_ticker`. |
+| `stonks/data.py` | `fetch_ticker_info(ticker)` — returns `{name, sector, exchange}` from yfinance, cached in-process. |
+| `stonks/strategy.py` | `compute_composite_score(indicators, horizon_label)` — public wrapper returning `(score, breakdown)` for the horizon-weighted composite. |
+
+`_prepare_overview(csv_path, extra_trades_df=None)` in `stonks.py` orchestrates the full pipeline: load CSV → merge extra trades → fetch all histories (including closed positions) → fetch benchmarks → reconstruct value history → compute risk metrics → compute benchmark comparisons.
 
 ---
 

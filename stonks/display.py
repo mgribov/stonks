@@ -548,6 +548,88 @@ def print_autotrade(
         )
 
 
+def print_scout_picks(picks: list, shares_per_ticker: int) -> None:
+    """Render a summary table of scouted positions with indicator scores.
+
+    Parameters
+    ----------
+    picks:
+        List of dicts with keys:
+            ticker, name, sector, exchange, price,
+            shares,              – shares to be added
+            score_6m,            – composite 6m strategy score  (-8…+8)
+            indicators           – dict from compute_all_indicators, or None
+    shares_per_ticker:
+        The default share count (shown in the table title).
+    """
+    total_cost = sum(p["price"] * p["shares"] for p in picks)
+
+    table = Table(
+        title=(
+            f"[bold]Scouted Positions[/bold] — "
+            f"{len(picks)} ticker(s), {shares_per_ticker} shares each"
+        ),
+        caption=f"Total new cost: [bold]{_money(total_cost)}[/bold]",
+        box=box.ROUNDED,
+        show_footer=True,
+        footer_style="bold",
+    )
+
+    table.add_column("Ticker",    style="bold cyan",  min_width=7)
+    table.add_column("Name",                          min_width=22)
+    table.add_column("Sector",    style="dim",        min_width=14)
+    table.add_column("Exchange",  style="dim",        min_width=6,  justify="center")
+    table.add_column("Price",     justify="right",    min_width=10)
+    table.add_column("Shares",    justify="right",    min_width=7)
+    table.add_column("Cost",      justify="right",    min_width=12)
+    table.add_column("RSI",       justify="center",   min_width=5)
+    table.add_column("MACD",      justify="center",   min_width=6)
+    table.add_column("SMA",       justify="center",   min_width=5)
+    table.add_column("BB",        justify="center",   min_width=5)
+    table.add_column("Score 6m",  justify="center",   min_width=9,
+                     footer=f"[dim]{len(picks)} picks[/dim]")
+
+    # Footer: total cost column
+    table.columns[6].footer = _money(total_cost)
+
+    for p in picks:
+        ind = p.get("indicators")
+        score = p.get("score_6m")
+
+        if ind is not None:
+            def _sc(s):
+                return f"[{_sig_color(s)}]{s:+d}[/]"
+            rsi_s  = _sc(ind["rsi_score"])
+            macd_s = _sc(ind["macd_score"])
+            sma_s  = _sc(ind["sma_score"])
+            bb_s   = _sc(ind["bb_score"])
+        else:
+            rsi_s = macd_s = sma_s = bb_s = "[dim]N/A[/dim]"
+
+        if score is not None:
+            sc_color = "green" if score > 0 else ("red" if score < 0 else "dim white")
+            score_s = f"[bold {sc_color}]{score:+d}[/bold {sc_color}]"
+        else:
+            score_s = "[dim]N/A[/dim]"
+
+        cost = p["price"] * p["shares"]
+        table.add_row(
+            p["ticker"],
+            p["name"][:28],
+            p["sector"][:18],
+            p.get("exchange", "—"),
+            _money(p["price"]),
+            str(p["shares"]),
+            _money(cost),
+            rsi_s, macd_s, sma_s, bb_s,
+            score_s,
+        )
+
+    console.print()
+    console.print(table)
+    console.print()
+
+
 def print_ticker_header(ticker: str) -> None:
     """Print a visual separator between multiple tickers in bulk runs."""
     console.rule(f"[bold cyan] {ticker} [/bold cyan]")
